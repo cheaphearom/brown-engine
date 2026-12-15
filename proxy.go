@@ -1,0 +1,114 @@
+// Copyright (c) 2026 Chea Phearom. All rights reserved.
+// Proprietary and confidential: see the LICENSE file.
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// forwarder passes a BROWN call on to the POS API (brown-api), unchanged. If brown-api cannot be reached at all
+// (not running, restarting), the same call goes to api instead. Nothing was sent in that case, so it is safe to
+// send it again; once brown-api has received a call, its answer (or timeout) is final.
+type forwarder struct {
+	primary, fallback string
+	client            *http.Client
+}
+
+var hopHeaders = map[string]bool{
+	"Connection": true, "Keep-Alive": true, "Proxy-Authenticate": true, "Proxy-Authorization": true,
+	"Te": true, "Trailer": true, "Transfer-Encoding": true, "Upgrade": true,
+}
+
+func newForwarder(primary, fallback string, timeout time.Duration) *forwarder {
+	tr := &http.Transport{
+		Proxy:               nil,
+		DialContext:         (&net.Dialer{Timeout: 3 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		MaxIdleConns:        200,
+		MaxIdleConnsPerHost: 100,
+		IdleConnTimeout:     90 * time.Second,
+	}
+	return &forwarder{primary: primary, fallback: fallback, client: &http.Client{Transport: tr, Timeout: timeout}}
+}
+
+// couldNotConnect: the request never reached the server, so sending it elsewhere cannot do it twice.
+func couldNotConnect(err error) bool {
+	var op *net.OpError
+	if errors.As(err, &op) && op.Op == "dial" {
+		return true
+	}
+	var dns *net.DNSError
+	return errors.As(err, &dns) || errors.Is(err, syscall.ECONNREFUSED)
+}
+
+// forward returns which upstream answered ("brown-api", "api" or "") for the access log.
+func (f *forwarder) forward(w http.ResponseWriter, r *http.Request, body []byte) string {
+	resp, err := f.send(r.Context(), f.primary, r, body)
+	used := "brown-api"
+	if err != nil && f.fallback != "" && couldNotConnect(err) {
+		resp, err = f.send(r.Context(), f.fallback, r, body)
+		used = "api"
+	}
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "Client.Timeout") {
+			writeError(w, http.StatusGatewayTimeout, "The POS API did not answer in time. Try again; sending the same order again is safe.")
+		} else {
+			writeError(w, http.StatusBadGateway, "The POS API could not be reached. Try again shortly.")
+		}
+		return ""
+	}
+	defer resp.Body.Close()
+	for k, vs := range resp.Header {
+		if hopHeaders[k] {
+			continue
+		}
+		for _, v := range vs {
+			w.Header().Add(k, v)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, resp.Body)
+	return used
+}
+
+func (f *forwarder) send(ctx context.Context, base string, r *http.Request, body []byte) (*http.Response, error) {
+	out, err := http.NewRequestWithContext(ctx, r.Method, base+r.URL.RequestURI(), bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	for k, vs := range r.Header {
+		if hopHeaders[k] || k == "Host" {
+			continue
+		}
+		for _, v := range vs {
+			out.Header.Add(k, v)
+		}
+	}
+	client := clientIP(r)
+	if prior := r.Header.Get("X-Forwarded-For"); prior != "" {
+		out.Header.Set("X-Forwarded-For", prior+", "+client)
+	} else {
+		out.Header.Set("X-Forwarded-For", client)
+	}
+	if r.Header.Get("X-Forwarded-Proto") == "" {
+		out.Header.Set("X-Forwarded-Proto", "http")
+	}
+	out.Header.Set("X-Forwarded-Host", r.Host)
+	out.Header.Set("X-Forwarded-By", "brown-engine")
+	return f.client.Do(out)
+}
+
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
