@@ -50,7 +50,8 @@ for (const [p, label] of [[`/brown/members/${mid}-none`, 'unknown member'], ['/b
 const items = [{ sku: 'CF-001', quantity: 1, size: 'Large', options: ['50%'] }];
 const q = await call(ENGINE, 'POST', '/brown/quote', { key, body: { storeCode: 'PP01', serviceType: 'pickup', items, customer: { memberId: mid } } });
 ok(q.s === 200 && q.j.member === true && q.j.total > 0, `quote passed on: total ${q.j.total}, member found`);
-const no = `ENG-${run}`;
+const no = q.j.orderNo; // the POS gives the orderNo at checkout
+ok(/^BRN-/.test(no ?? ''), `quote passed on with the POS orderNo ${no}`);
 const o = await call(ENGINE, 'POST', '/brown/orders', { key, body: { orderNo: no, storeCode: 'PP01', serviceType: 'pickup', total: q.j.total, paymentMethod: 'ABA', items, customer: { memberId: mid } } });
 ok(o.s === 200 && o.j.status === 'received', `order passed on: ${o.j.receiptNo}`);
 const again = await call(ENGINE, 'POST', '/brown/orders', { key, body: { orderNo: no, storeCode: 'PP01', serviceType: 'pickup', total: q.j.total, paymentMethod: 'ABA', items } });
