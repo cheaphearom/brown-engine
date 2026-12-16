@@ -1,6 +1,8 @@
 // Copyright (c) 2026 Chea Phearom. All rights reserved.
 // Proprietary and confidential: see the LICENSE file.
-package main
+
+// Package config reads brown-engine's settings from environment variables (see README.md).
+package config
 
 import (
 	"fmt"
@@ -12,7 +14,7 @@ import (
 	"time"
 )
 
-// Config comes from environment variables (see README.md).
+// Config holds every setting brown-engine runs with.
 type Config struct {
 	Port            string
 	DatabaseURL     string
@@ -26,13 +28,14 @@ type Config struct {
 	MaxBodyBytes    int64
 }
 
-func loadConfig() (Config, error) {
+// Load reads the settings and checks the required ones.
+func Load() (Config, error) {
 	c := Config{
-		Port:            env("PORT", "8080"),
+		Port:            Env("PORT", "8080"),
 		DatabaseURL:     os.Getenv("DATABASE_URL"),
 		DBMaxConns:      int32(envInt("DB_MAX_CONNS", 5)),
-		PosAPIURL:       strings.TrimRight(env("POS_API_URL", "http://brown-api:3000"), "/"),
-		PosFallbackURL:  strings.TrimRight(env("POS_API_FALLBACK_URL", "http://api:3000"), "/"),
+		PosAPIURL:       strings.TrimRight(Env("POS_API_URL", "http://brown-api:3000"), "/"),
+		PosFallbackURL:  strings.TrimRight(Env("POS_API_FALLBACK_URL", "http://api:3000"), "/"),
 		RateLimitPerMin: envInt("BROWN_RATE_LIMIT_PER_MINUTE", 3000),
 		KeyCache:        time.Duration(envInt("KEY_CACHE_SECONDS", 30)) * time.Second,
 		UpstreamTimeout: time.Duration(envInt("UPSTREAM_TIMEOUT_SECONDS", 60)) * time.Second,
@@ -41,8 +44,8 @@ func loadConfig() (Config, error) {
 	if c.DatabaseURL == "" {
 		return c, fmt.Errorf("DATABASE_URL is not set")
 	}
-	c.DatabaseURL = cleanDatabaseURL(c.DatabaseURL)
-	pv, ok := new(big.Rat).SetString(env("LOYALTY_POINT_VALUE", "0.01"))
+	c.DatabaseURL = CleanDatabaseURL(c.DatabaseURL)
+	pv, ok := new(big.Rat).SetString(Env("LOYALTY_POINT_VALUE", "0.01"))
 	if !ok || pv.Sign() < 0 {
 		return c, fmt.Errorf("LOYALTY_POINT_VALUE is not a number")
 	}
@@ -53,9 +56,9 @@ func loadConfig() (Config, error) {
 	return c, nil
 }
 
-// cleanDatabaseURL drops the Prisma-only settings (schema, connection_limit, pool_timeout), so the same
+// CleanDatabaseURL drops the Prisma-only settings (schema, connection_limit, pool_timeout), so the same
 // DATABASE_URL as the POS API can be used.
-func cleanDatabaseURL(raw string) string {
+func CleanDatabaseURL(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return raw
@@ -68,7 +71,8 @@ func cleanDatabaseURL(raw string) string {
 	return u.String()
 }
 
-func env(k, def string) string {
+// Env returns the variable, or def when it is empty.
+func Env(k, def string) string {
 	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
 		return v
 	}

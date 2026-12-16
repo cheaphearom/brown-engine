@@ -38,6 +38,30 @@ BROWN's developers see no difference: same address, same API key, same answers (
 A key revoked in the POS stops working here within `KEY_CACHE_SECONDS` (default 30). `last_used_at` is updated at
 most once a minute per key.
 
+## Code layout
+
+The code is in layers. Each layer only calls the one below it, and the services depend on small interfaces, so they
+are tested without a database.
+
+```
+cmd/brown-engine/main.go   start-up: reads the settings and wires the layers together
+internal/
+  config/       settings from environment variables
+  domain/       types and rules, no HTTP or SQL: APIKey, Member, Order, BrownStatus, point value, rounding
+  repository/   SQL (pgx): api_keys, customers + wallet cards, sales (BROWN orders)
+  service/      what a call does: Auth (key check + cache), Members, Orders; repository interfaces
+  handler/      HTTP: the router, GET member, GET order, /health; turns answers into the POS API's JSON
+  middleware/   access log, /brown path check, body limit, API key, rate limit
+  proxy/        passes calls on to brown-api, or api when brown-api cannot be reached
+  httpx/        JSON answers and errors shaped like the POS API's
+```
+
+A call goes: `middleware` (log → path → body → key → limit) → `handler` → `service` → `repository` → PostgreSQL. Calls
+brown-engine does not answer itself go from `middleware` to `proxy` instead.
+
+To add a call that brown-engine answers itself: add the query to `repository`, the rule to `service` (with a test
+using a fake repository), the JSON to `handler`, then register it in `handler/router.go`.
+
 ## Settings (environment)
 
 | Variable | Default | |
@@ -61,17 +85,19 @@ Locally:
 
 ```bash
 go test ./...
-DATABASE_URL=postgresql://pos:pos@localhost:5432/pos POS_API_URL=http://localhost:3001 POS_API_FALLBACK_URL=http://localhost:3000 go run .
+DATABASE_URL=postgresql://pos:pos@localhost:5432/pos POS_API_URL=http://localhost:3001 POS_API_FALLBACK_URL=http://localhost:3000 go run ./cmd/brown-engine
 ```
 
 ## Tests
 
-- `go test ./...`: status mapping, point value rounding, rate limit, key rules, time format.
+- `go test ./...`: every layer, without a database: domain rules (status names, point value, rounding, key rules),
+  services with fake repositories (key cache, store-limited keys), the whole router (keys, scopes, 404s, body limit,
+  rate limit, what is passed on) and the proxy (fallback to api only when brown-api cannot be reached).
 - `node test/contract.mjs`: with the POS API (seed data) and brown-engine running, sends the same calls to both and
   checks the answers are identical, including errors. `API_URL` and `ENGINE_URL` change the addresses.
 
 ## Keeping it in step with the POS API
 
-brown-engine copies only small rules from the POS API: the order status names (`brownStatus` in
-`pos-backend/src/brown/brown-orders.ts`), the member answer (`memberCard` in `brown-members.ts`) and the point value.
+brown-engine copies only small rules from the POS API: the order status names (`domain.BrownStatus`, from `brownStatus` in
+`pos-backend/src/brown/brown-orders.ts`), the member answer (`handler/members.go`, from `memberCard` in `brown-members.ts`) and the point value.
 When one of those changes in pos-backend, change it here too and run `test/contract.mjs`.
