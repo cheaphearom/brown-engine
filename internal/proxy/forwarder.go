@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Chea Phearom. All rights reserved.
 // Proprietary and confidential: see the LICENSE file.
-package main
+// Package proxy passes BROWN calls on to the POS API: brown-api, or api when brown-api cannot be reached.
+package proxy
 
 import (
 	"bytes"
@@ -12,12 +13,14 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/cheaphearom/brown-engine/internal/httpx"
 )
 
-// forwarder passes a BROWN call on to the POS API (brown-api), unchanged. If brown-api cannot be reached at all
+// Forwarder passes a BROWN call on to the POS API (brown-api), unchanged. If brown-api cannot be reached at all
 // (not running, restarting), the same call goes to api instead. Nothing was sent in that case, so it is safe to
 // send it again; once brown-api has received a call, its answer (or timeout) is final.
-type forwarder struct {
+type Forwarder struct {
 	primary, fallback string
 	client            *http.Client
 }
@@ -27,7 +30,8 @@ var hopHeaders = map[string]bool{
 	"Te": true, "Trailer": true, "Transfer-Encoding": true, "Upgrade": true,
 }
 
-func newForwarder(primary, fallback string, timeout time.Duration) *forwarder {
+// New: primary is brown-api, fallback is api (empty = none).
+func New(primary, fallback string, timeout time.Duration) *Forwarder {
 	tr := &http.Transport{
 		Proxy:               nil,
 		DialContext:         (&net.Dialer{Timeout: 3 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
@@ -35,7 +39,7 @@ func newForwarder(primary, fallback string, timeout time.Duration) *forwarder {
 		MaxIdleConnsPerHost: 100,
 		IdleConnTimeout:     90 * time.Second,
 	}
-	return &forwarder{primary: primary, fallback: fallback, client: &http.Client{Transport: tr, Timeout: timeout}}
+	return &Forwarder{primary: primary, fallback: fallback, client: &http.Client{Transport: tr, Timeout: timeout}}
 }
 
 // couldNotConnect: the request never reached the server, so sending it elsewhere cannot do it twice.
@@ -48,8 +52,17 @@ func couldNotConnect(err error) bool {
 	return errors.As(err, &dns) || errors.Is(err, syscall.ECONNREFUSED)
 }
 
-// forward returns which upstream answered ("brown-api", "api" or "") for the access log.
-func (f *forwarder) forward(w http.ResponseWriter, r *http.Request, body []byte) string {
+// ServeHTTP passes the call on and notes in the access log who answered ("brown-api", "api" or "").
+func (f *Forwarder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	httpx.InfoFrom(r).Via = f.forward(w, r)
+}
+
+func (f *Forwarder) forward(w http.ResponseWriter, r *http.Request) string {
+	body, err := io.ReadAll(r.Body) // already read and limited by middleware.BodyLimit
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "Could not read the request")
+		return ""
+	}
 	resp, err := f.send(r.Context(), f.primary, r, body)
 	used := "brown-api"
 	if err != nil && f.fallback != "" && couldNotConnect(err) {
@@ -58,9 +71,9 @@ func (f *forwarder) forward(w http.ResponseWriter, r *http.Request, body []byte)
 	}
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "Client.Timeout") {
-			writeError(w, http.StatusGatewayTimeout, "The POS API did not answer in time. Try again; sending the same order again is safe.")
+			httpx.WriteError(w, http.StatusGatewayTimeout, "The POS API did not answer in time. Try again; sending the same order again is safe.")
 		} else {
-			writeError(w, http.StatusBadGateway, "The POS API could not be reached. Try again shortly.")
+			httpx.WriteError(w, http.StatusBadGateway, "The POS API could not be reached. Try again shortly.")
 		}
 		return ""
 	}
@@ -78,7 +91,7 @@ func (f *forwarder) forward(w http.ResponseWriter, r *http.Request, body []byte)
 	return used
 }
 
-func (f *forwarder) send(ctx context.Context, base string, r *http.Request, body []byte) (*http.Response, error) {
+func (f *Forwarder) send(ctx context.Context, base string, r *http.Request, body []byte) (*http.Response, error) {
 	out, err := http.NewRequestWithContext(ctx, r.Method, base+r.URL.RequestURI(), bytes.NewReader(body))
 	if err != nil {
 		return nil, err
