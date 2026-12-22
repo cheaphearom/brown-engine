@@ -4,10 +4,12 @@
 package proxy
 
 import (
+	"context"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -79,5 +81,55 @@ func TestNoFallbackAfterTimeout(t *testing.T) {
 	w, via := send(New(slow.URL, api.URL, 100*time.Millisecond))
 	if w.Code != http.StatusGatewayTimeout || via != "" {
 		t.Fatalf("a call brown-api received is never sent again: got %d via %q", w.Code, via)
+	}
+}
+
+func TestRoundRobinTakesTurns(t *testing.T) {
+	// two listeners on the same port, on two loopback addresses: like two brown-api copies behind one name
+	a, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	port := a.Addr().(*net.TCPAddr).Port
+	b, err := net.Listen("tcp", net.JoinHostPort("127.0.0.2", strconv.Itoa(port)))
+	if err != nil {
+		t.Skip("127.0.0.2 not available here:", err)
+	}
+	defer b.Close()
+	for _, l := range []net.Listener{a, b} {
+		go func(l net.Listener) {
+			for {
+				c, err := l.Accept()
+				if err != nil {
+					return
+				}
+				c.Close()
+			}
+		}(l)
+	}
+	rr := newRoundRobin(&net.Dialer{Timeout: time.Second})
+	rr.lookup = func(context.Context, string) ([]string, error) { return []string{"127.0.0.2", "127.0.0.1"}, nil }
+	seen := map[string]int{}
+	for i := 0; i < 4; i++ {
+		c, err := rr.DialContext(context.Background(), "tcp", net.JoinHostPort("brown-api", strconv.Itoa(port)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen[c.RemoteAddr().(*net.TCPAddr).IP.String()]++
+		c.Close()
+	}
+	if seen["127.0.0.1"] != 2 || seen["127.0.0.2"] != 2 {
+		t.Fatalf("connections not shared in turn: %v", seen)
+	}
+
+	// a copy that is down is skipped
+	b.Close()
+	for i := 0; i < 3; i++ {
+		c, err := rr.DialContext(context.Background(), "tcp", net.JoinHostPort("brown-api", strconv.Itoa(port)))
+		if err != nil {
+			t.Fatal("should skip the closed copy:", err)
+		}
+		c.Close()
 	}
 }

@@ -10,7 +10,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sort"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -34,12 +36,47 @@ var hopHeaders = map[string]bool{
 func New(primary, fallback string, timeout time.Duration) *Forwarder {
 	tr := &http.Transport{
 		Proxy:               nil,
-		DialContext:         (&net.Dialer{Timeout: 3 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		DialContext:         newRoundRobin(&net.Dialer{Timeout: 3 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		MaxIdleConns:        200,
 		MaxIdleConnsPerHost: 100,
 		IdleConnTimeout:     90 * time.Second,
 	}
 	return &Forwarder{primary: primary, fallback: fallback, client: &http.Client{Transport: tr, Timeout: timeout}}
+}
+
+// roundRobin opens each new connection to the next address of a name. With several brown-api copies, the name
+// "brown-api" has one address per copy; a plain dial would almost always take the first one, so one copy would get
+// nearly every call. An address that refuses is skipped (a copy restarting).
+type roundRobin struct {
+	dialer *net.Dialer
+	lookup func(ctx context.Context, host string) ([]string, error)
+	next   atomic.Uint64
+}
+
+func newRoundRobin(d *net.Dialer) *roundRobin {
+	return &roundRobin{dialer: d, lookup: net.DefaultResolver.LookupHost}
+}
+
+func (r *roundRobin) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || net.ParseIP(host) != nil {
+		return r.dialer.DialContext(ctx, network, addr)
+	}
+	ips, err := r.lookup(ctx, host)
+	if err != nil || len(ips) < 2 {
+		return r.dialer.DialContext(ctx, network, addr)
+	}
+	sort.Strings(ips) // same order every time, so the turn moves fairly
+	start := int(r.next.Add(1)-1) % len(ips)
+	var last error
+	for i := range ips {
+		conn, err := r.dialer.DialContext(ctx, network, net.JoinHostPort(ips[(start+i)%len(ips)], port))
+		if err == nil {
+			return conn, nil
+		}
+		last = err
+	}
+	return nil, last
 }
 
 // couldNotConnect: the request never reached the server, so sending it elsewhere cannot do it twice.
